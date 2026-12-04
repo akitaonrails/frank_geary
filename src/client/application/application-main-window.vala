@@ -79,6 +79,10 @@ public class Application.MainWindow :
 
     private const int MIN_CONVERSATION_COUNT = 50;
 
+    // GDK numbers BTN_SIDE and BTN_BACK after the scroll wheel buttons.
+    private const uint MOUSE_BUTTON_SIDE = 8;
+    private const uint MOUSE_BUTTON_BACK = 11;
+
     static construct {
         // Set up default keybindings
         unowned Gtk.BindingSet bindings = Gtk.BindingSet.by_class(
@@ -407,6 +411,8 @@ public class Application.MainWindow :
     private Geary.TimeoutManager update_ui_timeout;
     private int64 update_ui_last = 0;
 
+    private Gtk.GestureMultiPress mouse_back_gesture;
+
     [GtkChild] private unowned Components.ApplicationHeaderBar application_headerbar;
     [GtkChild] private unowned Components.ConversationListHeaderBar conversation_list_headerbar;
     [GtkChild] public unowned Components.ConversationHeaderBar conversation_headerbar;
@@ -608,6 +614,11 @@ public class Application.MainWindow :
 
         // Window actions
         add_action_entries(MainWindow.WINDOW_ACTIONS, this);
+
+        this.mouse_back_gesture = new Gtk.GestureMultiPress(this);
+        this.mouse_back_gesture.set_button(0);
+        this.mouse_back_gesture.propagation_phase = CAPTURE;
+        this.mouse_back_gesture.pressed.connect(on_mouse_back_pressed);
 
         this.focus_in_event.connect((w, e) => {
             application.controller.window_focus_in();
@@ -2106,6 +2117,18 @@ public class Application.MainWindow :
             navigate_previous_pane();
         } else {
             focus_previous_pane();
+        }
+    }
+
+    private void on_mouse_back_pressed() {
+        uint button = this.mouse_back_gesture.get_current_button();
+        if ((button == MOUSE_BUTTON_SIDE || button == MOUSE_BUTTON_BACK) &&
+            this.outer_leaflet.folded &&
+            (this.outer_leaflet.visible_child_name == CONVERSATION_VIEWER ||
+             (this.inner_leaflet.folded && this.is_conversation_list_shown &&
+              this.folder_list_sidebar_visible))) {
+            this.mouse_back_gesture.set_state(CLAIMED);
+            activate_action(get_window_action(ACTION_NAVIGATION_BACK));
         }
     }
 
