@@ -70,18 +70,18 @@ public class Application.MainWindow :
     };
 
     // Handy leaflet children names
-    private const string INNER_LEAFLET = "inner_leaflet";
+    internal const string INNER_LEAFLET = "inner_leaflet";
     private const string FOLDER_LIST = "folder_list";
     private const string CONVERSATION_LIST = "conversation_list";
-    private const string CONVERSATION_VIEWER = "conversation_viewer";
+    internal const string CONVERSATION_VIEWER = "conversation_viewer";
 
     private const int UPDATE_UI_INTERVAL = 60;
 
     private const int MIN_CONVERSATION_COUNT = 50;
 
     // GDK numbers BTN_SIDE and BTN_BACK after the scroll wheel buttons.
-    private const uint MOUSE_BUTTON_SIDE = 8;
-    private const uint MOUSE_BUTTON_BACK = 11;
+    internal const uint MOUSE_BUTTON_SIDE = 8;
+    internal const uint MOUSE_BUTTON_BACK = 11;
 
     static construct {
         // Set up default keybindings
@@ -2120,15 +2120,36 @@ public class Application.MainWindow :
         }
     }
 
+    internal static bool should_navigate_back_on_mouse_button(
+        uint button,
+        bool outer_folded,
+        string? outer_visible_child,
+        bool inner_folded,
+        bool is_conversation_list_shown,
+        bool folder_list_sidebar_visible
+    ) {
+        return (
+            (button == MOUSE_BUTTON_SIDE || button == MOUSE_BUTTON_BACK) &&
+            outer_folded &&
+            (outer_visible_child == CONVERSATION_VIEWER ||
+             (inner_folded && is_conversation_list_shown &&
+              folder_list_sidebar_visible))
+        );
+    }
+
     private void on_mouse_back_pressed() {
         uint button = this.mouse_back_gesture.get_current_button();
-        if ((button == MOUSE_BUTTON_SIDE || button == MOUSE_BUTTON_BACK) &&
-            this.outer_leaflet.folded &&
-            (this.outer_leaflet.visible_child_name == CONVERSATION_VIEWER ||
-             (this.inner_leaflet.folded && this.is_conversation_list_shown &&
-              this.folder_list_sidebar_visible))) {
+        if (should_navigate_back_on_mouse_button(
+                button,
+                this.outer_leaflet.folded,
+                this.outer_leaflet.visible_child_name,
+                this.inner_leaflet.folded,
+                this.is_conversation_list_shown,
+                this.folder_list_sidebar_visible)) {
             this.mouse_back_gesture.set_state(CLAIMED);
             activate_action(get_window_action(ACTION_NAVIGATION_BACK));
+        } else {
+            this.mouse_back_gesture.set_state(DENIED);
         }
     }
 
