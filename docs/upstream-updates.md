@@ -36,4 +36,5 @@ Keep FrankGeary changes small and separated by feature:
 1. autocomplete/no-reply policy;
 2. Copy Image;
 3. folder sidebar toggle;
-4. docs/packaging/CI.
+4. compact mouse back-button navigation;
+5. docs/packaging/CI.

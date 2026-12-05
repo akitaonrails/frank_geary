@@ -70,6 +70,14 @@ Toggle back any time with <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>M</kbd>.
 
 > Email addresses in the screenshots are placeholders.
 
+### Mouse back-button navigation in compact windows
+
+When the window is narrow enough for the panes to fold, Geary shows a **Back**
+button in the top-left header bar. FrankGeary maps the mouse back button to that
+same navigation action so you can step back from a message to the conversation
+list (and from the conversation list to the folder sidebar, when visible)
+without reaching for the header bar.
+
 Installing on Arch Linux (AUR)
 ------------------------------
 
