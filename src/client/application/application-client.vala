@@ -1170,7 +1170,7 @@ public class Application.Client : Gtk.Application {
         Gee.Collection<Geary.App.Conversation>? conversations = null;
         MainWindow? current = this.last_active_main_window;
         if (current != null) {
-            folder = current.selected_folder;
+            folder = current.get_action_folder();
             conversations = current.conversation_list_view.selected;
         }
         this.new_window.begin(folder, conversations);

@@ -70,6 +70,7 @@ public class FolderList.Tree : Sidebar.Tree, Geary.BaseInterface {
             if (entry != null) {
                 entry.set_has_new(has_new);
             }
+            inboxes_branch.update_has_new();
         }
     }
 
@@ -223,6 +224,10 @@ public class FolderList.Tree : Sidebar.Tree, Geary.BaseInterface {
         }
         place_cursor(this.inboxes_branch.unified, false);
         return true;
+    }
+
+    internal int get_unified_unread_count() {
+        return this.inboxes_branch.unified.get_count();
     }
 
     internal Gee.List<Geary.Folder> get_inbox_folders() {

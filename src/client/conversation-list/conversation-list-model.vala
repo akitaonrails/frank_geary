@@ -38,7 +38,7 @@ public class ConversationList.Model : Object, ListModel {
         if (!this.monitors.add(monitor)) {
             return;
         }
-        if (this.is_unified) {
+        if (this.is_unified && !monitor.is_monitoring) {
             this.scanning.add(monitor);
         }
         monitor.conversations_added.connect(on_conversations_added);
@@ -151,6 +151,10 @@ public class ConversationList.Model : Object, ListModel {
     }
 
     private bool insert_conversation(Geary.App.Conversation convo) {
+        if (this.items.find(convo, null)) {
+            return false;
+        }
+
         // The conversation may be bogus, if so don't do anything
         Geary.Email? last_email = convo.get_latest_recv_email(Geary.App.Conversation.Location.ANYWHERE);
 

@@ -11,17 +11,25 @@ public class FolderList.InboxesBranch : Sidebar.Branch {
                                         Sidebar.SelectableEntry,
                                         Sidebar.EmphasizableEntry {
         private int unread = 0;
+        private bool has_new = false;
 
         public string get_sidebar_name() { return _("Unified Inbox"); }
         public string? get_sidebar_tooltip() { return null; }
         public string? get_sidebar_icon() { return "mail-inbox-symbolic"; }
         public int get_count() { return this.unread; }
         public string to_string() { return get_sidebar_name(); }
-        public bool is_emphasized() { return this.unread > 0; }
+        public bool is_emphasized() { return this.has_new; }
 
         internal void set_count(int unread) {
             if (this.unread != unread) {
                 this.unread = unread;
+                entry_changed();
+            }
+        }
+
+        internal void set_has_new(bool has_new) {
+            if (this.has_new != has_new) {
+                this.has_new = has_new;
                 entry_changed();
             }
         }
@@ -96,6 +104,18 @@ public class FolderList.InboxesBranch : Sidebar.Branch {
         prune(entry);
         folder_entries.unset(account);
         update_unread();
+        update_has_new();
+    }
+
+    internal void update_has_new() {
+        bool has_new = false;
+        foreach (var entry in this.folder_entries.values) {
+            if (entry.is_emphasized()) {
+                has_new = true;
+                break;
+            }
+        }
+        this.unified.set_has_new(has_new);
     }
 
     private void update_unread() {

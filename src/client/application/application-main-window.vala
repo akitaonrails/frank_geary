@@ -925,6 +925,7 @@ public class Application.MainWindow :
             if (!folders.contains(folder)) {
                 var monitor = this.inbox_monitors.get(folder);
                 this.inbox_monitors.unset(folder);
+                folder.properties.notify.disconnect(update_headerbar);
                 model.remove_monitor(monitor);
                 this.progress_monitor.remove(folder.opening_monitor);
                 this.progress_monitor.remove(monitor.progress_monitor);
@@ -936,6 +937,7 @@ public class Application.MainWindow :
             if (!this.inbox_monitors.has_key(folder)) {
                 var monitor = new_conversation_monitor(folder);
                 this.inbox_monitors.set(folder, monitor);
+                folder.properties.notify.connect(update_headerbar);
                 model.add_monitor(monitor);
                 this.progress_monitor.add(folder.opening_monitor);
                 this.progress_monitor.add(monitor.progress_monitor);
@@ -943,6 +945,7 @@ public class Application.MainWindow :
             }
         }
         update_unified_account();
+        update_headerbar();
         on_conversation_count_changed();
     }
 
@@ -952,11 +955,17 @@ public class Application.MainWindow :
         this.conversation_list_view.set_model(null);
 
         foreach (var monitor in this.inbox_monitors.values) {
+            monitor.base_folder.properties.notify.disconnect(update_headerbar);
             this.progress_monitor.remove(monitor.base_folder.opening_monitor);
             this.progress_monitor.remove(monitor.progress_monitor);
             close_conversation_monitor(monitor);
         }
         this.inbox_monitors.clear();
+    }
+
+    internal bool is_folder_shown(Geary.Folder folder) {
+        return this.selected_folder == folder ||
+            (this.unified_inbox != null && this.inbox_monitors.has_key(folder));
     }
 
     private void update_unified_account() {
@@ -1813,7 +1822,8 @@ public class Application.MainWindow :
                     to_open.start_monitoring.end(res);
                 } catch (GLib.IOError.CANCELLED err) {
                 } catch (GLib.Error err) {
-                    if (this.inbox_monitors.get(to_open.base_folder) == to_open) {
+                    if (this.unified_inbox != null &&
+                        this.inbox_monitors.get(to_open.base_folder) == to_open) {
                         this.unified_inbox.finish_scan(to_open);
                     }
                     handle_error(to_open.base_folder.account.information, err);
@@ -1998,11 +2008,13 @@ public class Application.MainWindow :
 
     private void update_headerbar() {
         update_title();
-        if (this.selected_folder != null) {
+        int count = 0;
+        if (this.unified_inbox != null) {
+            count = this.folder_list.get_unified_unread_count();
+        } else if (this.selected_folder != null) {
             // Current folder's name followed by its unread count,
             // i.e. "Inbox (42)" except for Drafts and Outbox, where
             // we show total count
-            int count;
             switch (this.selected_folder.used_as) {
             case DRAFTS:
             case OUTBOX:
@@ -2013,12 +2025,12 @@ public class Application.MainWindow :
                 count = this.selected_folder.properties.email_unread;
                 break;
             }
+        }
 
-            if (count > 0) {
-                this.conversation_list_headerbar.folder = _("%s (%d)").printf(
-                    this.conversation_list_headerbar.folder, count
-                );
-            }
+        if (count > 0) {
+            this.conversation_list_headerbar.folder = _("%s (%d)").printf(
+                this.conversation_list_headerbar.folder, count
+            );
         }
     }
 
@@ -2070,6 +2082,10 @@ public class Application.MainWindow :
         get_window_action(ACTION_DELETE_CONVERSATION).set_enabled(
             sensitive && sources.size > 0 && Geary.traverse(sources)
                 .all(folder => folder is Geary.FolderSupport.Remove)
+        );
+        get_window_action(ACTION_TOGGLE_JUNK).set_enabled(
+            sensitive && sources.size > 0 && Geary.traverse(sources)
+                .all(folder => folder.used_as != DRAFTS && folder.used_as != OUTBOX)
         );
 
         update_trash_action();
@@ -2758,15 +2774,18 @@ public class Application.MainWindow :
         get_window_action(ACTION_MARK_AS_STARRED).set_enabled(unstarred_selected);
         get_window_action(ACTION_MARK_AS_UNSTARRED).set_enabled(starred_selected);
 
-        var folder = get_action_folder();
+        var sources = group_conversations(this.conversation_list_view.selected).get_keys();
         get_window_action(ACTION_TOGGLE_JUNK).set_enabled(
-            folder != null && folder.used_as != JUNK &&
-            folder.used_as != DRAFTS && folder.used_as != OUTBOX
+            sources.size > 0 && Geary.traverse(sources).all(
+                folder => folder.used_as != JUNK &&
+                    folder.used_as != DRAFTS &&
+                    folder.used_as != OUTBOX
+            )
         );
     }
 
     // A destination folder or an account-specific menu applies to one source.
-    private Geary.Folder? get_action_folder() {
+    internal Geary.Folder? get_action_folder() {
         var folder = this.selected_folder;
         if (this.unified_inbox != null) {
             foreach (var conversation in this.conversation_list_view.selected) {
@@ -2840,8 +2859,11 @@ public class Application.MainWindow :
     }
 
     private void on_mark_as_junk_toggle() {
-        Geary.Folder? source = get_action_folder();
-        if (source != null) {
+        var sources = group_conversations(this.conversation_list_view.selected);
+        foreach (var source in sources.get_keys()) {
+            if (source.used_as == DRAFTS || source.used_as == OUTBOX) {
+                continue;
+            }
             Geary.Folder.SpecialUse destination =
                 (source.used_as != JUNK)
                 ? Geary.Folder.SpecialUse.JUNK
@@ -2849,7 +2871,7 @@ public class Application.MainWindow :
             this.controller.move_conversations_special.begin(
                 source,
                 destination,
-                this.conversation_list_view.selected,
+                sources.get(source),
                 (obj, res) => {
                     try {
                         this.controller.move_conversations_special.end(res);

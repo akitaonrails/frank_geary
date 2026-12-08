@@ -32,6 +32,7 @@ internal class ConversationList.Row : Gtk.ListBoxRow {
 
     internal Geary.App.Conversation conversation;
     private Application.Configuration config;
+    private Geary.AccountInformation? account_information = null;
     private DateTime? recv_time;
 
     internal signal void toggle_flag(ConversationList.Row row,
@@ -52,9 +53,9 @@ internal class ConversationList.Row : Gtk.ListBoxRow {
                     this.preview, "visible");
 
         if (show_account) {
-            var information = conversation.base_folder.account.information;
-            information.changed.connect(on_account_changed);
-            on_account_changed(information);
+            this.account_information = conversation.base_folder.account.information;
+            this.account_information.changed.connect(on_account_changed);
+            on_account_changed(this.account_information);
             this.account_name.show();
         }
 
@@ -65,8 +66,19 @@ internal class ConversationList.Row : Gtk.ListBoxRow {
         update();
     }
 
+    public override void destroy() {
+        this.conversation.email_flags_changed.disconnect(update_flags);
+        if (this.account_information != null) {
+            this.account_information.changed.disconnect(on_account_changed);
+            this.account_information = null;
+        }
+        base.destroy();
+    }
+
     private void on_account_changed(Geary.AccountInformation information) {
-        this.account_name.label = information.display_name;
+        if (this.account_name != null) {
+            this.account_name.label = information.display_name;
+        }
     }
 
     internal void update() {
