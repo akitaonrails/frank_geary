@@ -8,10 +8,10 @@
 public class Mock.FolderPoperties : Geary.FolderProperties {
 
 
-    public FolderPoperties() {
+    public FolderPoperties(int email_total = 0, int email_unread = 0) {
         base(
-            0,
-            0,
+            email_total,
+            email_unread,
             Geary.Trillian.UNKNOWN,
             Geary.Trillian.UNKNOWN,
             Geary.Trillian.UNKNOWN,
@@ -19,6 +19,10 @@ public class Mock.FolderPoperties : Geary.FolderProperties {
             false,
             false
         );
+    }
+
+    public void set_unread(int unread) {
+        this.email_unread = unread;
     }
 
 }

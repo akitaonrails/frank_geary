@@ -116,7 +116,7 @@ internal class Application.NotificationPluginContext :
             this.folder_information.has_key(folder) && (
                 window == null ||
                 !window.has_toplevel_focus ||
-                window.selected_folder != folder ||
+                !window.is_folder_shown(folder) ||
                 window.conversation_list_view.vadjustment.value > 0.0
             )
         );

@@ -6,31 +6,75 @@
  * (version 2.1 or later). See the COPYING file in this distribution.
  */
 
-// The whole goal of this class to wrap the ConversationMonitor with a view that presents a sorted list
+// Presents conversations from one or more monitors in received-date order.
 public class ConversationList.Model : Object, ListModel {
     internal GLib.GenericArray<Geary.App.Conversation> items = new GLib.GenericArray<Geary.App.Conversation>();
-    internal Geary.App.ConversationMonitor monitor { get; set; }
+    internal bool is_unified { get; private set; }
+    internal bool is_loading { get { return !this.scanning.is_empty; } }
 
-    private bool scanning = false;
+    private Gee.HashSet<Geary.App.ConversationMonitor> monitors =
+        new Gee.HashSet<Geary.App.ConversationMonitor>();
+    private Gee.HashSet<Geary.App.ConversationMonitor> scanning =
+        new Gee.HashSet<Geary.App.ConversationMonitor>();
+    private uint loaded_timeout = 0;
 
-    internal Model(Geary.App.ConversationMonitor monitor) {
-        this.monitor = monitor;
+    internal Model(Geary.App.ConversationMonitor? monitor = null) {
+        this.is_unified = (monitor == null);
+        if (monitor != null) {
+            add_monitor(monitor);
+        }
+    }
 
+    ~Model() {
+        foreach (var monitor in this.monitors) {
+            disconnect_monitor(monitor);
+        }
+        if (this.loaded_timeout != 0) {
+            GLib.Source.remove(this.loaded_timeout);
+        }
+    }
+
+    internal void add_monitor(Geary.App.ConversationMonitor monitor) {
+        if (!this.monitors.add(monitor)) {
+            return;
+        }
+        if (this.is_unified && !monitor.is_monitoring) {
+            this.scanning.add(monitor);
+        }
         monitor.conversations_added.connect(on_conversations_added);
         monitor.conversation_appended.connect(on_conversation_updated);
         monitor.conversation_trimmed.connect(on_conversation_updated);
         monitor.conversations_removed.connect(on_conversations_removed);
         monitor.scan_started.connect(on_scan_started);
         monitor.scan_completed.connect(on_scan_completed);
+        if (monitor.size > 0) {
+            on_conversations_added(monitor.read_only_view);
+        }
     }
 
-    ~Model() {
-        this.monitor.conversations_added.disconnect(on_conversations_added);
-        this.monitor.conversation_appended.disconnect(on_conversation_updated);
-        this.monitor.conversation_trimmed.disconnect(on_conversation_updated);
-        this.monitor.conversations_removed.disconnect(on_conversations_removed);
-        this.monitor.scan_started.disconnect(on_scan_started);
-        this.monitor.scan_completed.disconnect(on_scan_completed);
+    internal void remove_monitor(Geary.App.ConversationMonitor monitor) {
+        if (this.monitors.remove(monitor)) {
+            disconnect_monitor(monitor);
+            var removed = new Gee.ArrayList<Geary.App.Conversation>();
+            foreach (var conversation in this.items) {
+                if (conversation.base_folder == monitor.base_folder) {
+                    removed.add(conversation);
+                }
+            }
+            if (!removed.is_empty) {
+                on_conversations_removed(removed);
+            }
+            finish_scan(monitor);
+        }
+    }
+
+    private void disconnect_monitor(Geary.App.ConversationMonitor monitor) {
+        monitor.conversations_added.disconnect(on_conversations_added);
+        monitor.conversation_appended.disconnect(on_conversation_updated);
+        monitor.conversation_trimmed.disconnect(on_conversation_updated);
+        monitor.conversations_removed.disconnect(on_conversations_removed);
+        monitor.scan_started.disconnect(on_scan_started);
+        monitor.scan_completed.disconnect(on_scan_completed);
     }
 
     public signal void conversations_added(bool start);
@@ -39,7 +83,13 @@ public class ConversationList.Model : Object, ListModel {
     public signal void conversation_updated(Geary.App.Conversation convo);
 
     private static int compare(Object a, Object b) {
-        return Util.Email.compare_conversation_descending(a as Geary.App.Conversation, b as Geary.App.Conversation);
+        var first = (Geary.App.Conversation) a;
+        var second = (Geary.App.Conversation) b;
+        int order = Util.Email.compare_conversation_descending(first, second);
+        return order != 0 ? order : strcmp(
+            first.base_folder.account.information.id,
+            second.base_folder.account.information.id
+        );
     }
 
     // ------------------------
@@ -47,26 +97,40 @@ public class ConversationList.Model : Object, ListModel {
     // ------------------------
 
     private void on_scan_started(Geary.App.ConversationMonitor source) {
-        this.scanning = true;
+        this.scanning.add(source);
     }
 
     private void on_scan_completed(Geary.App.ConversationMonitor source) {
-        this.scanning = false;
-        GLib.Timeout.add(100, () => {
-            if (!this.scanning) {
-                conversations_loaded();
-            }
-            return false;
-        });
+        finish_scan(source);
+    }
+
+    internal void finish_scan(Geary.App.ConversationMonitor source) {
+        this.scanning.remove(source);
+        if (!this.is_loading && this.loaded_timeout == 0) {
+            this.loaded_timeout = GLib.Timeout.add(100, () => {
+                this.loaded_timeout = 0;
+                if (!this.is_loading) {
+                    conversations_loaded();
+                }
+                return GLib.Source.REMOVE;
+            });
+        }
     }
 
     public bool load_more(int amount) {
-        if (this.scanning) {
+        if (this.is_loading) {
             return false;
         }
 
-        this.monitor.min_window_count += amount;
-        return true;
+        bool requested = false;
+        foreach (var monitor in this.monitors) {
+            if (!this.is_unified ||
+                (monitor.is_monitoring && monitor.can_load_more)) {
+                monitor.min_window_count += amount;
+                requested = true;
+            }
+        }
+        return requested;
     }
 
 
@@ -75,7 +139,7 @@ public class ConversationList.Model : Object, ListModel {
     // ------------------------
 
     public Object? get_item(uint position) {
-        return this.items.get(position);
+        return position < this.items.length ? this.items.get(position) : null;
     }
 
     public Type get_item_type() {
@@ -87,6 +151,10 @@ public class ConversationList.Model : Object, ListModel {
     }
 
     private bool insert_conversation(Geary.App.Conversation convo) {
+        if (this.items.find(convo, null)) {
+            return false;
+        }
+
         // The conversation may be bogus, if so don't do anything
         Geary.Email? last_email = convo.get_latest_recv_email(Geary.App.Conversation.Location.ANYWHERE);
 

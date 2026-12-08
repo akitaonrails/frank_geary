@@ -24,6 +24,7 @@ internal class ConversationList.Row : Gtk.ListBoxRow {
     [GtkChild] unowned Gtk.Label participants;
     [GtkChild] unowned Gtk.Label date;
     [GtkChild] unowned Gtk.Label count_badge;
+    [GtkChild] unowned Gtk.Label account_name;
 
     [GtkChild] unowned Gtk.Image flagged_icon;
 
@@ -31,6 +32,7 @@ internal class ConversationList.Row : Gtk.ListBoxRow {
 
     internal Geary.App.Conversation conversation;
     private Application.Configuration config;
+    private Geary.AccountInformation? account_information = null;
     private DateTime? recv_time;
 
     internal signal void toggle_flag(ConversationList.Row row,
@@ -40,7 +42,8 @@ internal class ConversationList.Row : Gtk.ListBoxRow {
 
     internal Row(Application.Configuration config,
                  Geary.App.Conversation conversation,
-                 bool selection_mode_enabled) {
+                 bool selection_mode_enabled,
+                 bool show_account = false) {
         this.config = config;
         this.conversation = conversation;
 
@@ -49,11 +52,33 @@ internal class ConversationList.Row : Gtk.ListBoxRow {
         config.bind(Application.Configuration.DISPLAY_PREVIEW_KEY,
                     this.preview, "visible");
 
+        if (show_account) {
+            this.account_information = conversation.base_folder.account.information;
+            this.account_information.changed.connect(on_account_changed);
+            on_account_changed(this.account_information);
+            this.account_name.show();
+        }
+
         if (selection_mode_enabled) {
             set_selection_enabled(true);
         }
 
         update();
+    }
+
+    public override void destroy() {
+        this.conversation.email_flags_changed.disconnect(update_flags);
+        if (this.account_information != null) {
+            this.account_information.changed.disconnect(on_account_changed);
+            this.account_information = null;
+        }
+        base.destroy();
+    }
+
+    private void on_account_changed(Geary.AccountInformation information) {
+        if (this.account_name != null) {
+            this.account_name.label = information.display_name;
+        }
     }
 
     internal void update() {

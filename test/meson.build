@@ -94,6 +94,7 @@ test_client_sources = [
   'client/composer/composer-web-view-test.vala',
   'client/composer/composer-widget-test.vala',
   'client/composer/contact-entry-completion-test.vala',
+  'client/conversation-list/unified-inbox-test.vala',
   'client/util/util-cache-test.vala',
   'client/util/util-email-test.vala',
   'client/util/util-js-test.vala',
