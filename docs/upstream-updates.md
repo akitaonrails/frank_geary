@@ -37,4 +37,5 @@ Keep FrankGeary changes small and separated by feature:
 2. Copy Image;
 3. folder sidebar toggle;
 4. compact mouse back-button navigation;
-5. docs/packaging/CI.
+5. unified inbox;
+6. docs/packaging/CI.
