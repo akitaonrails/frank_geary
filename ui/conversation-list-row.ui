@@ -79,6 +79,16 @@
                     <property name="fill">True</property>
                   </packing>
                 </child>
+                <child>
+                  <object class="GtkLabel" id="account_name">
+                    <property name="no-show-all">True</property>
+                    <property name="ellipsize">end</property>
+                    <property name="xalign">0</property>
+                    <style>
+                      <class name="tertiary"/>
+                    </style>
+                  </object>
+                </child>
               </object>
               <packing>
                 <property name="expand">True</property>

@@ -19,6 +19,12 @@ that machinery with proper native implementations.
 Features
 --------
 
+### Unified Inbox
+
+With multiple accounts, select **Unified Inbox** at the top of **Inboxes** to
+see conversations from all account inboxes in one feed, newest first. Each
+conversation shows its account, and the sidebar shows the combined unread count.
+
 ### Wider recipient autocomplete
 
 Geary has built-in composer autocomplete, but stock Geary only suggests

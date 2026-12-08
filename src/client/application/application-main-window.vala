@@ -307,6 +307,10 @@ public class Application.MainWindow :
         get; private set; default = null;
     }
 
+    private ConversationList.Model? unified_inbox = null;
+    private Gee.HashMap<Geary.Folder, Geary.App.ConversationMonitor> inbox_monitors =
+        new Gee.HashMap<Geary.Folder, Geary.App.ConversationMonitor>();
+
     /** Specifies if the conversation list is currently displayed. */
     public bool is_folder_list_shown {
         get {
@@ -349,6 +353,12 @@ public class Application.MainWindow :
     /** Determines if conversations in the selected folder can be trashed. */
     public bool selected_folder_supports_trash {
         get {
+            if (this.unified_inbox != null) {
+                var sources = group_conversations(this.conversation_list_view.selected);
+                return sources.size > 0 && Geary.traverse(
+                    sources.get_keys()
+                ).all(folder => Controller.does_folder_support_trash(folder));
+            }
             return Controller.does_folder_support_trash(this.selected_folder);
         }
     }
@@ -402,6 +412,7 @@ public class Application.MainWindow :
     // Caches the last non-search folder so it can be re-selected on
     // the search folder closing
     private Geary.Folder? previous_non_search_folder = null;
+    private bool previous_location_was_unified = false;
 
     private Geary.AggregateProgressMonitor progress_monitor = new Geary.AggregateProgressMonitor();
 
@@ -714,6 +725,10 @@ public class Application.MainWindow :
 
     /** {@inheritDoc} */
     public override void destroy() {
+        if (this.unified_inbox != null) {
+            this.folder_open.cancel();
+            close_unified_inbox();
+        }
         if (this.application != null) {
             this.controller.account_available.disconnect(
                 on_account_available
@@ -740,7 +755,9 @@ public class Application.MainWindow :
         string title = _("Geary");
         string? account_name = null;
         string? folder_name = null;
-        if (account != null && folder != null) {
+        if (this.unified_inbox != null) {
+            title = folder_name = _("Unified Inbox");
+        } else if (account != null && folder != null) {
             account_name = account.account.information.display_name;
             folder_name = folder.display_name;
             /// Translators: Main window title, first string
@@ -800,7 +817,18 @@ public class Application.MainWindow :
     public async void select_folder(Geary.Folder? to_select,
                                     bool is_interactive,
                                     bool inhibit_autoselect = false) {
-        if (this.selected_folder != to_select) {
+        yield select_location(to_select, false, is_interactive, inhibit_autoselect);
+    }
+
+    private async void select_location(Geary.Folder? to_select,
+                                       bool is_unified,
+                                       bool is_interactive,
+                                       bool inhibit_autoselect = false) {
+        if (this.selected_folder != to_select ||
+            (this.unified_inbox != null) != is_unified) {
+            if (is_unified || (to_select != null && to_select.used_as != SEARCH)) {
+                this.previous_location_was_unified = false;
+            }
             // Cancel any existing folder loading
             this.folder_open.cancel();
             var cancellable = this.folder_open = new GLib.Cancellable();
@@ -820,6 +848,9 @@ public class Application.MainWindow :
                 close_conversation_monitor(this.conversations);
                 this.conversations = null;
                 this.conversation_list_view.set_monitor(null);
+            }
+            if (this.unified_inbox != null) {
+                close_unified_inbox();
             }
 
             this.conversation_list_info_bars.remove_all();
@@ -842,13 +873,12 @@ public class Application.MainWindow :
                      !this.folder_list.select_inbox(to_select.account))) {
                     this.folder_list.select_folder(to_select);
                 }
-            } else {
+            } else if (!is_unified) {
                 this.folder_list.deselect_folder();
             }
 
             update_title();
             update_conversation_actions(NONE);
-            update_trash_action();
 
             this.conversation_viewer.show_loading();
             this.previous_selection_was_interactive = is_interactive;
@@ -863,16 +893,7 @@ public class Application.MainWindow :
                 this.progress_monitor.add(to_select.opening_monitor);
                 to_select.properties.notify.connect(update_headerbar);
 
-                this.conversations = new Geary.App.ConversationMonitor(
-                    to_select,
-                    // Include fields for the conversation viewer as well so
-                    // conversations can be displayed without having to go
-                    // back to the db
-                    ConversationList.View.REQUIRED_FIELDS |
-                    ConversationListBox.REQUIRED_FIELDS |
-                    ConversationEmail.REQUIRED_FOR_CONSTRUCT,
-                    MIN_CONVERSATION_COUNT
-                );
+                this.conversations = new_conversation_monitor(to_select);
                 this.progress_monitor.add(this.conversations.progress_monitor);
 
                 if (inhibit_autoselect) {
@@ -882,10 +903,77 @@ public class Application.MainWindow :
 
                 yield open_conversation_monitor(this.conversations, cancellable);
                 yield this.controller.process_pending_composers();
+            } else if (is_unified) {
+                this.unified_inbox = new ConversationList.Model();
+                this.unified_inbox.conversations_loaded.connect(on_unified_inbox_loaded);
+                this.conversation_list_view.set_model(this.unified_inbox);
+                update_unified_inbox();
             }
         }
 
         update_headerbar();
+    }
+
+    private void update_unified_inbox() {
+        var model = this.unified_inbox;
+        if (model == null) {
+            return;
+        }
+
+        var folders = this.folder_list.get_inbox_folders();
+        foreach (var folder in this.inbox_monitors.keys.to_array()) {
+            if (!folders.contains(folder)) {
+                var monitor = this.inbox_monitors.get(folder);
+                this.inbox_monitors.unset(folder);
+                model.remove_monitor(monitor);
+                this.progress_monitor.remove(folder.opening_monitor);
+                this.progress_monitor.remove(monitor.progress_monitor);
+                close_conversation_monitor(monitor);
+            }
+        }
+
+        foreach (var folder in folders) {
+            if (!this.inbox_monitors.has_key(folder)) {
+                var monitor = new_conversation_monitor(folder);
+                this.inbox_monitors.set(folder, monitor);
+                model.add_monitor(monitor);
+                this.progress_monitor.add(folder.opening_monitor);
+                this.progress_monitor.add(monitor.progress_monitor);
+                open_conversation_monitor.begin(monitor, this.folder_open);
+            }
+        }
+        update_unified_account();
+        on_conversation_count_changed();
+    }
+
+    private void close_unified_inbox() {
+        this.unified_inbox.conversations_loaded.disconnect(on_unified_inbox_loaded);
+        this.unified_inbox = null;
+        this.conversation_list_view.set_model(null);
+
+        foreach (var monitor in this.inbox_monitors.values) {
+            this.progress_monitor.remove(monitor.base_folder.opening_monitor);
+            this.progress_monitor.remove(monitor.progress_monitor);
+            close_conversation_monitor(monitor);
+        }
+        this.inbox_monitors.clear();
+    }
+
+    private void update_unified_account() {
+        if (this.unified_inbox != null) {
+            var folder = get_action_folder() ??
+                Geary.Collection.first(this.folder_list.get_inbox_folders());
+            select_account(folder != null ? folder.account : null);
+        }
+    }
+
+    private void on_unified_inbox_loaded() {
+        on_conversation_count_changed();
+        var scrollbar = this.conversation_list_view.get_vscrollbar() as Gtk.Scrollbar;
+        if (this.unified_inbox != null && is_visible() &&
+            (scrollbar == null || !scrollbar.get_visible())) {
+            this.conversation_list_view.load_more(MIN_CONVERSATION_COUNT);
+        }
     }
 
     /** Selects the given account, folder and conversations. */
@@ -1055,7 +1143,10 @@ public class Application.MainWindow :
         if (context != null) {
             // If the current folder is not the search folder, save it
             // so it can be re-selected later when search is closed
-            if (this.previous_non_search_folder == null &&
+            if (this.unified_inbox != null) {
+                this.previous_location_was_unified = true;
+                this.previous_non_search_folder = null;
+            } else if (this.previous_non_search_folder == null &&
                 this.selected_folder != null &&
                 this.selected_folder.used_as != SEARCH) {
                 this.previous_non_search_folder = this.selected_folder;
@@ -1083,9 +1174,12 @@ public class Application.MainWindow :
     internal void stop_search(bool is_interactive) {
         // If the search folder is current selected, deselect and
         // re-select any previously selected folder
-        if (this.selected_folder == null ||
-            this.selected_folder.used_as == SEARCH) {
+        if (this.unified_inbox == null &&
+            (this.selected_folder == null ||
+             this.selected_folder.used_as == SEARCH)) {
             var to_select = this.previous_non_search_folder;
+            bool restore_unified = this.previous_location_was_unified;
+            this.previous_location_was_unified = false;
             if (to_select == null) {
                 var account = get_selected_account_context();
                 if (account != null) {
@@ -1094,12 +1188,12 @@ public class Application.MainWindow :
 
             }
             this.previous_non_search_folder = null;
-            if (to_select != null) {
-                this.select_folder.begin(
-                    to_select, is_interactive
-                );
-            } else {
-                select_first_inbox(is_interactive);
+            if (!restore_unified || !this.folder_list.select_unified_inbox()) {
+                if (to_select != null) {
+                    this.select_folder.begin(to_select, is_interactive);
+                } else {
+                    select_first_inbox(is_interactive);
+                }
             }
         }
         this.folder_list.remove_search();
@@ -1152,11 +1246,11 @@ public class Application.MainWindow :
     /**
      * Removes the given account from the main window.
      *
-     * If `to_select` is not null, the given folder will be selected,
-     * otherwise no folder will be.
+     * Selects a remaining inbox when removing the account outside shutdown.
      */
     private async void remove_account(AccountContext to_remove,
-                                      Geary.Folder? to_select) {
+                                      Geary.Folder? to_select,
+                                      bool is_shutdown) {
         if (this.accounts.contains(to_remove)) {
             // Explicitly unset the selected folder if it belongs to the
             // account so we block until it's gone. This also clears the
@@ -1180,7 +1274,7 @@ public class Application.MainWindow :
             to_remove.commands.undone.disconnect(on_command_undo);
             to_remove.commands.redone.disconnect(on_command_redo);
             to_remove.folders_available.disconnect(on_folders_available);
-            to_remove.folders_available.disconnect(on_folders_unavailable);
+            to_remove.folders_unavailable.disconnect(on_folders_unavailable);
 
             this.progress_monitor.remove(to_remove.account.background_progress);
             Geary.Smtp.ClientService? smtp = (
@@ -1191,9 +1285,16 @@ public class Application.MainWindow :
             }
 
             // Finally, remove the account and its folders
-            remove_folders(to_remove.get_folders(), false);
+            remove_folders(to_remove.get_folders());
             this.folder_list.remove_account(to_remove.account);
             this.accounts.remove(to_remove);
+            if (this.unified_inbox != null && !this.folder_list.has_unified_inbox) {
+                Geary.Folder? remaining = is_shutdown ? null :
+                    Geary.Collection.first(this.folder_list.get_inbox_folders());
+                yield select_folder(remaining, false);
+            } else {
+                update_unified_inbox();
+            }
         }
     }
 
@@ -1215,11 +1316,11 @@ public class Application.MainWindow :
             this.folder_list.add_folder(context);
             context.folder.use_changed.connect(on_use_changed);
         }
+        update_unified_inbox();
     }
 
     /** Removes a folder from the window. */
-    private void remove_folders(Gee.Collection<FolderContext> to_remove,
-                                bool update_selecton) {
+    private void remove_folders(Gee.Collection<FolderContext> to_remove) {
         foreach (var context in to_remove) {
             Geary.Folder folder = context.folder;
             if (this.selected_folder == folder) {
@@ -1352,6 +1453,7 @@ public class Application.MainWindow :
 
         // Folder list
         this.folder_list.folder_selected.connect(on_folder_selected);
+        this.folder_list.unified_inbox_selected.connect(on_unified_inbox_selected);
         this.folder_list.move_conversation.connect(on_move_conversation);
         this.folder_list.copy_conversation.connect(on_copy_conversation);
         this.folder_list.folder_activated.connect(on_folder_activated);
@@ -1629,7 +1731,8 @@ public class Application.MainWindow :
         this.conversation_headerbar.full_actions.selected_conversations = to_select.size;
         this.conversation_headerbar.compact_actions.selected_conversations = to_select.size;
 
-        if (this.selected_folder != null && !this.has_composer) {
+        if ((this.selected_folder != null || this.unified_inbox != null) &&
+            !this.has_composer) {
             switch(to_select.size) {
             case 0:
                 update_conversation_actions(NONE);
@@ -1645,7 +1748,9 @@ public class Application.MainWindow :
                 // last email was removed but the conversation monitor
                 // hasn't signalled its removal yet. In this case,
                 // just don't load it since it will soon disappear.
-                AccountContext? context = get_selected_account_context();
+                AccountContext? context = this.controller.get_context_for_account(
+                    convo.base_folder.account.information
+                );
                 if (context != null && convo.get_count() > 0) {
                     try {
                         yield this.conversation_viewer.load_conversation(
@@ -1680,6 +1785,17 @@ public class Application.MainWindow :
         }
     }
 
+    private Geary.App.ConversationMonitor new_conversation_monitor(Geary.Folder folder) {
+        // Include the fields needed by both the list and the viewer.
+        return new Geary.App.ConversationMonitor(
+            folder,
+            ConversationList.View.REQUIRED_FIELDS |
+            ConversationListBox.REQUIRED_FIELDS |
+            ConversationEmail.REQUIRED_FOR_CONSTRUCT,
+            MIN_CONVERSATION_COUNT
+        );
+    }
+
     private async void open_conversation_monitor(Geary.App.ConversationMonitor to_open,
                                                  GLib.Cancellable cancellable) {
         to_open.scan_completed.connect(on_scan_completed);
@@ -1695,7 +1811,11 @@ public class Application.MainWindow :
             (obj, res) => {
                 try {
                     to_open.start_monitoring.end(res);
+                } catch (GLib.IOError.CANCELLED err) {
                 } catch (GLib.Error err) {
+                    if (this.inbox_monitors.get(to_open.base_folder) == to_open) {
+                        this.unified_inbox.finish_scan(to_open);
+                    }
                     handle_error(to_open.base_folder.account.information, err);
                 }
             }
@@ -1740,19 +1860,20 @@ public class Application.MainWindow :
     }
 
     private async void create_composer_from_viewer(Composer.Widget.ContextType type) {
-        Geary.Account? account = this.selected_account;
-        ConversationEmail? email_view = null;
         ConversationListBox? list_view = this.conversation_viewer.current_list;
         if (list_view != null) {
-            email_view = list_view.get_reply_target();
-        }
-        if (account != null && email_view != null) {
-            string? quote = yield email_view.get_selection_for_quoting();
-            yield create_composer(account, type, email_view.email, quote);
+            ConversationEmail? email_view = list_view.get_reply_target();
+            if (email_view != null) {
+                string? quote = yield email_view.get_selection_for_quoting();
+                yield create_composer(
+                    list_view.conversation.base_folder.account, type, email_view.email, quote
+                );
+            }
         }
     }
 
     private void on_conversations_selected(Gee.Set<Geary.App.Conversation> selected) {
+        update_unified_account();
         bool folded = this.outer_leaflet.folded;
         // If folded, selection handled by activate
         if (selected.size > 1 || !folded) {
@@ -1821,18 +1942,21 @@ public class Application.MainWindow :
                 select_conversations.begin(selected, Gee.Collection.empty(), true);
             }
             go_to_next_pane(true);
-        } else if (this.selected_folder != null) {
-            if (this.selected_folder.used_as != DRAFTS) {
+        } else {
+            var folder = activated.base_folder;
+            if (folder.used_as != DRAFTS) {
                 this.application.new_window.begin(
-                    this.selected_folder,
-                    this.conversation_list_view.selected
-                    );
+                    folder,
+                    this.unified_inbox != null
+                        ? Geary.Collection.single(activated)
+                        : this.conversation_list_view.selected
+                );
             } else {
                 // TODO: Determine how to map between conversations
                 // and drafts correctly.
                 Geary.Email draft = activated.get_latest_recv_email(IN_FOLDER);
                 this.create_composer.begin(
-                    this.selected_folder.account,
+                    folder.account,
                     EDIT,
                     draft,
                     null
@@ -1844,10 +1968,16 @@ public class Application.MainWindow :
     private void on_conversation_count_changed() {
         // Only update the UI if we don't currently have a composer,
         // so we don't clobber it
-        if (!this.has_composer) {
-            if (this.conversations.size == 0) {
+        if (!this.has_composer &&
+            (this.conversations != null || this.unified_inbox != null)) {
+            uint size = this.unified_inbox != null
+                ? this.unified_inbox.get_n_items() : this.conversations.size;
+            if (size == 0) {
+                if (this.unified_inbox != null && this.unified_inbox.is_loading) {
+                    return;
+                }
                 // Let the user know if there's no available conversations
-                if (this.selected_folder.used_as == SEARCH) {
+                if (this.selected_folder != null && this.selected_folder.used_as == SEARCH) {
                     this.conversation_viewer.show_empty_search();
                 } else {
                     this.conversation_viewer.show_empty_folder();
@@ -1895,6 +2025,8 @@ public class Application.MainWindow :
     private void update_conversation_actions(ConversationCount count) {
         bool sensitive = (count != NONE);
         bool multiple = (count == MULTIPLE);
+        Geary.Folder? action_folder = get_action_folder();
+        var sources = group_conversations(this.conversation_list_view.selected).get_keys();
 
         bool find_in_enabled = (
             sensitive && !multiple && this.is_conversation_viewer_shown
@@ -1905,15 +2037,15 @@ public class Application.MainWindow :
         bool reply_sensitive = (
             sensitive &&
             !multiple &&
-            this.selected_folder != null &&
-            this.selected_folder.used_as != DRAFTS
+            action_folder != null &&
+            action_folder.used_as != DRAFTS
         );
         get_window_action(ACTION_REPLY_CONVERSATION).set_enabled(reply_sensitive);
         get_window_action(ACTION_REPLY_ALL_CONVERSATION).set_enabled(reply_sensitive);
         get_window_action(ACTION_FORWARD_CONVERSATION).set_enabled(reply_sensitive);
 
         bool copy_enabled = (
-            sensitive && (this.selected_folder is Geary.FolderSupport.Copy)
+            sensitive && (action_folder is Geary.FolderSupport.Copy)
         );
         get_window_action(ACTION_SHOW_COPY_MENU).set_enabled(copy_enabled);
         foreach (var actions in this.folder_conversation_actions) {
@@ -1921,22 +2053,26 @@ public class Application.MainWindow :
         }
 
         bool mark_enabled = (
-            sensitive && (this.selected_folder is Geary.FolderSupport.Mark)
+            sensitive && sources.size > 0 && Geary.traverse(sources)
+                .all(folder => folder is Geary.FolderSupport.Mark)
         );
         foreach (var actions in this.folder_conversation_actions) {
             actions.set_mark_sensitive(mark_enabled);
         }
 
         get_window_action(ACTION_ARCHIVE_CONVERSATION).set_enabled(
-            sensitive && (this.selected_folder is Geary.FolderSupport.Archive)
+            sensitive && sources.size > 0 && Geary.traverse(sources)
+                .all(folder => folder is Geary.FolderSupport.Archive)
         );
         get_window_action(ACTION_TRASH_CONVERSATION).set_enabled(
             sensitive && this.selected_folder_supports_trash
         );
         get_window_action(ACTION_DELETE_CONVERSATION).set_enabled(
-            sensitive && (this.selected_folder is Geary.FolderSupport.Remove)
+            sensitive && sources.size > 0 && Geary.traverse(sources)
+                .all(folder => folder is Geary.FolderSupport.Remove)
         );
 
+        update_trash_action();
         this.update_context_dependent_actions.begin(sensitive);
     }
 
@@ -1956,10 +2092,11 @@ public class Application.MainWindow :
         this.action_update_cancellable = cancellable;
 
         Gee.MultiMap<Geary.EmailIdentifier, Type>? selected_operations = null;
-        if (this.selected_folder != null) {
+        Geary.Folder? folder = get_action_folder();
+        if (folder != null) {
             AccountContext? context =
                 this.controller.get_context_for_account(
-                    this.selected_folder.account.information
+                    folder.account.information
                 );
             if (context != null) {
                 Gee.Collection<Geary.EmailIdentifier> ids =
@@ -2028,8 +2165,9 @@ public class Application.MainWindow :
                 this.inner_leaflet.navigate(Hdy.NavigationDirection.FORWARD);
                 focus = this.conversation_list_view;
             } else {
+                var folder = get_action_folder();
                 if (this.conversation_list_view.selected.size == 1 &&
-                    this.selected_folder.properties.email_total > 0) {
+                    folder != null && folder.properties.email_total > 0) {
                     this.outer_leaflet.navigate(Hdy.NavigationDirection.FORWARD);
                     focus = this.conversation_viewer.visible_child;
                 }
@@ -2336,7 +2474,7 @@ public class Application.MainWindow :
         if (!is_shutdown) {
             to_select = get_first_inbox();
         }
-        this.remove_account.begin(account, to_select);
+        this.remove_account.begin(account, to_select, is_shutdown);
     }
 
     private void on_folders_available(Gee.Collection<FolderContext> available) {
@@ -2344,7 +2482,8 @@ public class Application.MainWindow :
     }
 
     private void on_folders_unavailable(Gee.Collection<FolderContext> unavailable) {
-        remove_folders(unavailable, true);
+        remove_folders(unavailable);
+        update_unified_inbox();
     }
 
     private void on_use_changed(Geary.Folder folder,
@@ -2376,6 +2515,7 @@ public class Application.MainWindow :
                 }
             }
         }
+        update_unified_inbox();
     }
 
     private void on_command_execute(Command command) {
@@ -2456,16 +2596,31 @@ public class Application.MainWindow :
     // this signal does not necessarily indicate that the application
     // previously didn't have focus and now it does
     private void on_has_toplevel_focus() {
+        clear_visible_new_messages();
+    }
+
+    private void clear_visible_new_messages() {
+        var visible = this.conversation_list_view.visible_conversations;
         if (this.selected_folder != null) {
-            this.controller.clear_new_messages(
-                this.selected_folder,
-                this.conversation_list_view.visible_conversations
-            );
+            this.controller.clear_new_messages(this.selected_folder, visible);
+        } else if (this.unified_inbox != null) {
+            var sources = group_conversations(visible);
+            foreach (var folder in sources.get_keys()) {
+                if (this.inbox_monitors.has_key(folder)) {
+                    var conversations = new Gee.HashSet<Geary.App.Conversation>();
+                    conversations.add_all(sources.get(folder));
+                    this.controller.clear_new_messages(folder, conversations);
+                }
+            }
         }
     }
 
     private void on_folder_selected(Geary.Folder? folder) {
         this.select_folder.begin(folder, true);
+    }
+
+    private void on_unified_inbox_selected() {
+        this.select_location.begin(null, true, true);
     }
 
     private void on_select_inbox(SimpleAction action, Variant? parameter) {
@@ -2494,13 +2649,11 @@ public class Application.MainWindow :
     }
 
     private void on_visible_conversations_changed() {
-        if (this.selected_folder != null) {
-            this.controller.clear_new_messages(this.selected_folder, this.conversation_list_view.visible_conversations);
-        }
+        clear_visible_new_messages();
     }
 
     private void on_folder_activated(Geary.Folder? folder) {
-        if (folder != null) {
+        if (folder != null || this.unified_inbox != null) {
             // Focus on conversation list will autoselect
             go_to_next_pane(!this.application.config.autoselect);
         }
@@ -2605,24 +2758,56 @@ public class Application.MainWindow :
         get_window_action(ACTION_MARK_AS_STARRED).set_enabled(unstarred_selected);
         get_window_action(ACTION_MARK_AS_UNSTARRED).set_enabled(starred_selected);
 
-        // If we're in Drafts/Outbox, we also shouldn't set a message as junk
-        bool in_junk_folder = (selected_folder.used_as == JUNK);
+        var folder = get_action_folder();
         get_window_action(ACTION_TOGGLE_JUNK).set_enabled(
-            !in_junk_folder &&
-            selected_folder.used_as != DRAFTS &&
-            selected_folder.used_as != OUTBOX
+            folder != null && folder.used_as != JUNK &&
+            folder.used_as != DRAFTS && folder.used_as != OUTBOX
         );
+    }
+
+    // A destination folder or an account-specific menu applies to one source.
+    private Geary.Folder? get_action_folder() {
+        var folder = this.selected_folder;
+        if (this.unified_inbox != null) {
+            foreach (var conversation in this.conversation_list_view.selected) {
+                if (folder != null && folder != conversation.base_folder) {
+                    return null;
+                }
+                folder = conversation.base_folder;
+            }
+        }
+        return folder;
+    }
+
+    private Gee.MultiMap<Geary.Folder, Geary.App.Conversation> group_conversations(
+        Gee.Collection<Geary.App.Conversation> conversations
+    ) {
+        var groups = new Gee.HashMultiMap<Geary.Folder, Geary.App.Conversation>();
+        foreach (var conversation in conversations) {
+            var folder = this.selected_folder ?? conversation.base_folder;
+            groups.set(folder, conversation);
+        }
+        return groups;
     }
 
     private void on_mark_conversations(Gee.Collection<Geary.App.Conversation> conversations,
                                        Geary.NamedFlag flag) {
-        Geary.Folder? location = this.selected_folder;
-        if (location != null) {
+        mark_conversations(conversations, flag, true);
+    }
+
+    private void mark_conversations(Gee.Collection<Geary.App.Conversation> conversations,
+                                    Geary.NamedFlag flag,
+                                    bool add) {
+        if (this.selected_folder == null && this.unified_inbox == null) {
+            return;
+        }
+        var sources = group_conversations(conversations);
+        foreach (var location in sources.get_keys()) {
             this.controller.mark_conversations.begin(
                 location,
-                conversations,
+                sources.get(location),
                 flag,
-                true,
+                add,
                 (obj, res) => {
                     try {
                         this.controller.mark_conversations.end(res);
@@ -2635,87 +2820,27 @@ public class Application.MainWindow :
     }
 
     private void on_mark_as_read() {
-        Geary.Folder? location = this.selected_folder;
-        if (location != null) {
-            this.controller.mark_conversations.begin(
-                location,
-                this.conversation_list_view.selected,
-                Geary.EmailFlags.UNREAD,
-                false,
-                (obj, res) => {
-                    try {
-                        this.controller.mark_conversations.end(res);
-                    } catch (GLib.Error err) {
-                        handle_error(location.account.information, err);
-                    }
-                }
-            );
-        }
+        mark_conversations(this.conversation_list_view.selected, Geary.EmailFlags.UNREAD, false);
         this.conversation_list_view.selection_mode_enabled = false;
     }
 
     private void on_mark_as_unread() {
-        Geary.Folder? location = this.selected_folder;
-        if (location != null) {
-            this.controller.mark_conversations.begin(
-                location,
-                this.conversation_list_view.selected,
-                Geary.EmailFlags.UNREAD,
-                true,
-                (obj, res) => {
-                    try {
-                        this.controller.mark_conversations.end(res);
-                    } catch (GLib.Error err) {
-                        handle_error(location.account.information, err);
-                    }
-                }
-            );
-        }
+        mark_conversations(this.conversation_list_view.selected, Geary.EmailFlags.UNREAD, true);
         this.conversation_list_view.selection_mode_enabled = false;
     }
 
     private void on_mark_as_starred() {
-        Geary.Folder? location = this.selected_folder;
-        if (location != null) {
-            this.controller.mark_conversations.begin(
-                location,
-                this.conversation_list_view.selected,
-                Geary.EmailFlags.FLAGGED,
-                true,
-                (obj, res) => {
-                    try {
-                        this.controller.mark_conversations.end(res);
-                    } catch (GLib.Error err) {
-                        handle_error(location.account.information, err);
-                    }
-                }
-            );
-        }
+        mark_conversations(this.conversation_list_view.selected, Geary.EmailFlags.FLAGGED, true);
         this.conversation_list_view.selection_mode_enabled = false;
     }
 
     private void on_mark_as_unstarred() {
-        Geary.Folder? location = this.selected_folder;
-        if (location != null) {
-            this.controller.mark_conversations.begin(
-                location,
-                this.conversation_list_view.selected,
-                Geary.EmailFlags.FLAGGED,
-                false,
-                (obj, res) => {
-                    try {
-                        this.controller.mark_conversations.end(res);
-                    } catch (GLib.Error err) {
-                        handle_error(location.account.information, err);
-                    }
-                }
-            );
-        }
+        mark_conversations(this.conversation_list_view.selected, Geary.EmailFlags.FLAGGED, false);
         this.conversation_list_view.selection_mode_enabled = false;
     }
 
     private void on_mark_as_junk_toggle() {
-        Geary.Folder? source = this.selected_folder;
+        Geary.Folder? source = get_action_folder();
         if (source != null) {
             Geary.Folder.SpecialUse destination =
                 (source.used_as != JUNK)
@@ -2739,8 +2864,8 @@ public class Application.MainWindow :
 
     private void on_move_conversation(Geary.Folder destination) {
         Geary.FolderSupport.Move source =
-            this.selected_folder as Geary.FolderSupport.Move;
-        if (source != null) {
+            get_action_folder() as Geary.FolderSupport.Move;
+        if (source != null && source.account == destination.account) {
             this.controller.move_conversations.begin(
                 source,
                 destination,
@@ -2760,8 +2885,8 @@ public class Application.MainWindow :
 
     private void on_copy_conversation(Geary.Folder destination) {
         Geary.FolderSupport.Copy source =
-            this.selected_folder as Geary.FolderSupport.Copy;
-        if (source != null) {
+            get_action_folder() as Geary.FolderSupport.Copy;
+        if (source != null && source.account == destination.account) {
             this.controller.copy_conversations.begin(
                 source,
                 destination,
@@ -2780,31 +2905,22 @@ public class Application.MainWindow :
     }
 
     private void on_archive_conversation() {
-        Geary.Folder source = this.selected_folder;
-        if (source != null) {
-            this.controller.move_conversations_special.begin(
-                source,
-                ARCHIVE,
-                this.conversation_list_view.selected,
-                (obj, res) => {
-                    try {
-                        this.controller.move_conversations_special.end(res);
-                    } catch (GLib.Error err) {
-                        handle_error(source.account.information, err);
-                    }
-                }
-            );
-        }
+        move_selected_conversations(ARCHIVE);
         this.conversation_list_view.selection_mode_enabled = false;
     }
 
     private void on_trash_conversation() {
-        Geary.Folder source = this.selected_folder;
-        if (source != null) {
+        move_selected_conversations(TRASH);
+        // No need to disable selection mode, handled by model change
+    }
+
+    private void move_selected_conversations(Geary.Folder.SpecialUse destination) {
+        var sources = group_conversations(this.conversation_list_view.selected);
+        foreach (var source in sources.get_keys()) {
             this.controller.move_conversations_special.begin(
                 source,
-                TRASH,
-                this.conversation_list_view.selected,
+                destination,
+                sources.get(source),
                 (obj, res) => {
                     try {
                         this.controller.move_conversations_special.end(res);
@@ -2814,26 +2930,28 @@ public class Application.MainWindow :
                 }
             );
         }
-        // No need to disable selection mode, handled by model change
     }
 
     private void on_delete_conversation() {
-        Geary.FolderSupport.Remove target =
-            this.selected_folder as Geary.FolderSupport.Remove;
-        Gee.Collection<Geary.App.Conversation> conversations =
-            this.conversation_list_view.selected;
-        if (target != null && this.prompt_delete_conversations(conversations.size)) {
-            this.controller.delete_conversations.begin(
-                target,
-                conversations,
-                (obj, res) => {
-                    try {
-                        this.controller.delete_conversations.end(res);
-                    } catch (GLib.Error err) {
-                        handle_error(target.account.information, err);
-                    }
+        var selected = this.conversation_list_view.selected;
+        var sources = group_conversations(selected);
+        if (sources.size > 0 && prompt_delete_conversations(selected.size)) {
+            foreach (var source in sources.get_keys()) {
+                var target = source as Geary.FolderSupport.Remove;
+                if (target != null) {
+                    this.controller.delete_conversations.begin(
+                        target,
+                        sources.get(source),
+                        (obj, res) => {
+                            try {
+                                this.controller.delete_conversations.end(res);
+                            } catch (GLib.Error err) {
+                                handle_error(target.account.information, err);
+                            }
+                        }
+                    );
                 }
-            );
+            }
         }
         // No need to disable selection mode, handled by model change
     }
@@ -2850,85 +2968,70 @@ public class Application.MainWindow :
                                Gee.Collection<Geary.EmailIdentifier> messages,
                                Geary.NamedFlag? to_add,
                                Geary.NamedFlag? to_remove) {
-        Geary.Folder? location = this.selected_folder;
-        if (location != null) {
-            Geary.EmailFlags add_flags = null;
-            if (to_add != null) {
-                add_flags = new Geary.EmailFlags();
-                add_flags.add(to_add);
-            }
-            Geary.EmailFlags remove_flags = null;
-            if (to_remove != null) {
-                remove_flags = new Geary.EmailFlags();
-                remove_flags.add(to_remove);
-            }
-            this.controller.mark_messages.begin(
-                location,
-                Geary.Collection.single(view.conversation),
-                messages,
-                add_flags,
-                remove_flags,
-                (obj, res) => {
-                    try {
-                        this.controller.mark_messages.end(res);
-                    } catch (GLib.Error err) {
-                        handle_error(location.account.information, err);
-                    }
+        var location = view.conversation.base_folder;
+        var add_flags = to_add != null ? new Geary.EmailFlags.with(to_add) : null;
+        var remove_flags = to_remove != null ? new Geary.EmailFlags.with(to_remove) : null;
+        this.controller.mark_messages.begin(
+            location,
+            Geary.Collection.single(view.conversation),
+            messages,
+            add_flags,
+            remove_flags,
+            (obj, res) => {
+                try {
+                    this.controller.mark_messages.end(res);
+                } catch (GLib.Error err) {
+                    handle_error(location.account.information, err);
                 }
-            );
-        }
+            }
+        );
         this.conversation_list_view.selection_mode_enabled = false;
     }
 
-    private void on_email_reply_to_sender(Geary.Email target, string? quote) {
-        if (this.selected_account != null) {
-            this.create_composer.begin(
-                this.selected_account, REPLY_SENDER, target, quote
-            );
-        }
+    private void on_email_reply_to_sender(ConversationListBox view,
+                                           Geary.Email target, string? quote) {
+        this.create_composer.begin(
+            view.conversation.base_folder.account, REPLY_SENDER, target, quote
+        );
         this.conversation_list_view.selection_mode_enabled = false;
     }
 
-    private void on_email_reply_to_all(Geary.Email target, string? quote) {
-        if (this.selected_account != null) {
-            this.create_composer.begin(
-                this.selected_account, REPLY_ALL, target, quote
-            );
-        }
+    private void on_email_reply_to_all(ConversationListBox view,
+                                        Geary.Email target, string? quote) {
+        this.create_composer.begin(
+            view.conversation.base_folder.account, REPLY_ALL, target, quote
+        );
         this.conversation_list_view.selection_mode_enabled = false;
     }
 
-    private void on_email_forward(Geary.Email target, string? quote) {
-        if (this.selected_account != null) {
-            this.create_composer.begin(
-                this.selected_account, FORWARD, target, quote
-            );
-        }
+    private void on_email_forward(ConversationListBox view,
+                                   Geary.Email target, string? quote) {
+        this.create_composer.begin(
+            view.conversation.base_folder.account, FORWARD, target, quote
+        );
         this.conversation_list_view.selection_mode_enabled = false;
     }
 
     private void on_email_trash(ConversationListBox view, Geary.Email target) {
-        Geary.Folder? source = this.selected_folder;
-        if (source != null) {
-            this.controller.move_messages_special.begin(
-                source,
-                TRASH,
-                Geary.Collection.single(view.conversation),
-                Geary.Collection.single(target.id),
-                (obj, res) => {
-                    try {
-                        this.controller.move_messages_special.end(res);
-                    } catch (GLib.Error err) {
-                        handle_error(source.account.information, err);
-                    }
+        var source = view.conversation.base_folder;
+        this.controller.move_messages_special.begin(
+            source,
+            TRASH,
+            Geary.Collection.single(view.conversation),
+            Geary.Collection.single(target.id),
+            (obj, res) => {
+                try {
+                    this.controller.move_messages_special.end(res);
+                } catch (GLib.Error err) {
+                    handle_error(source.account.information, err);
                 }
-            );
-        }
+            }
+        );
     }
 
     private void on_email_delete(ConversationListBox view, Geary.Email target) {
         Geary.FolderSupport.Remove? source =
-            this.selected_folder as Geary.FolderSupport.Remove;
+            view.conversation.base_folder as Geary.FolderSupport.Remove;
         if (source != null && prompt_delete_messages(1)) {
             this.controller.delete_messages.begin(
                 source,

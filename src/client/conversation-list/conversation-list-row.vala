@@ -24,6 +24,7 @@ internal class ConversationList.Row : Gtk.ListBoxRow {
     [GtkChild] unowned Gtk.Label participants;
     [GtkChild] unowned Gtk.Label date;
     [GtkChild] unowned Gtk.Label count_badge;
+    [GtkChild] unowned Gtk.Label account_name;
 
     [GtkChild] unowned Gtk.Image flagged_icon;
 
@@ -40,7 +41,8 @@ internal class ConversationList.Row : Gtk.ListBoxRow {
 
     internal Row(Application.Configuration config,
                  Geary.App.Conversation conversation,
-                 bool selection_mode_enabled) {
+                 bool selection_mode_enabled,
+                 bool show_account = false) {
         this.config = config;
         this.conversation = conversation;
 
@@ -49,11 +51,22 @@ internal class ConversationList.Row : Gtk.ListBoxRow {
         config.bind(Application.Configuration.DISPLAY_PREVIEW_KEY,
                     this.preview, "visible");
 
+        if (show_account) {
+            var information = conversation.base_folder.account.information;
+            information.changed.connect(on_account_changed);
+            on_account_changed(information);
+            this.account_name.show();
+        }
+
         if (selection_mode_enabled) {
             set_selection_enabled(true);
         }
 
         update();
+    }
+
+    private void on_account_changed(Geary.AccountInformation information) {
+        this.account_name.label = information.display_name;
     }
 
     internal void update() {

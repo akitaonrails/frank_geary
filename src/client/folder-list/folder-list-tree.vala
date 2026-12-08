@@ -16,11 +16,16 @@ public class FolderList.Tree : Sidebar.Tree, Geary.BaseInterface {
 
 
     public signal void folder_selected(Geary.Folder? folder);
+    public signal void unified_inbox_selected();
     public signal void folder_activated(Geary.Folder? folder);
     public signal void copy_conversation(Geary.Folder folder);
     public signal void move_conversation(Geary.Folder folder);
 
     public Geary.Folder? selected { get ; private set; default = null; }
+
+    internal bool has_unified_inbox {
+        get { return has_branch(this.inboxes_branch); }
+    }
 
     private Gee.HashMap<Geary.Account, AccountBranch> account_branches
         = new Gee.HashMap<Geary.Account, AccountBranch>();
@@ -92,6 +97,9 @@ public class FolderList.Tree : Sidebar.Tree, Geary.BaseInterface {
         if (entry != null) {
             this.selected = entry.folder;
             folder_selected(entry.folder);
+        } else if (selectable == this.inboxes_branch.unified) {
+            this.selected = null;
+            unified_inbox_selected();
         }
     }
 
@@ -99,6 +107,8 @@ public class FolderList.Tree : Sidebar.Tree, Geary.BaseInterface {
         AbstractFolderEntry? entry = selectable as AbstractFolderEntry;
         if (entry != null) {
             folder_activated(entry.folder);
+        } else if (selectable == this.inboxes_branch.unified) {
+            folder_activated(null);
         }
     }
 
@@ -150,7 +160,8 @@ public class FolderList.Tree : Sidebar.Tree, Geary.BaseInterface {
         }
 
         // if Inbox, remove from inboxes branch, selected or not
-        if (folder.used_as == INBOX)
+        var inbox = this.inboxes_branch.get_entry_for_account(account);
+        if (inbox != null && inbox.folder == folder)
             inboxes_branch.remove_inbox(account);
 
         account_branch.remove_folder(folder.path);
@@ -204,6 +215,25 @@ public class FolderList.Tree : Sidebar.Tree, Geary.BaseInterface {
 
         place_cursor(entry, false);
         return true;
+    }
+
+    internal bool select_unified_inbox() {
+        if (!this.has_unified_inbox) {
+            return false;
+        }
+        place_cursor(this.inboxes_branch.unified, false);
+        return true;
+    }
+
+    internal Gee.List<Geary.Folder> get_inbox_folders() {
+        var folders = new Gee.ArrayList<Geary.Folder>();
+        foreach (var entry in this.inboxes_branch.folder_entries.values) {
+            folders.add(entry.folder);
+        }
+        folders.sort((a, b) => Geary.AccountInformation.compare_ascending(
+            a.account.information, b.account.information
+        ));
+        return folders;
     }
 
     public void deselect_folder() {

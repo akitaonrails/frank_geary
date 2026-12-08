@@ -132,17 +132,27 @@ public class ConversationList.View : Gtk.ScrolledWindow, Geary.BaseInterface {
      * Set the conversation monitor which the listview is displaying
      */
     public void set_monitor(Geary.App.ConversationMonitor? monitor) {
+        set_model(monitor == null ? null : new Model(monitor));
+    }
+
+    internal void set_model(Model? model) {
         if (this.model != null) {
             this.model.conversations_loaded.disconnect(on_conversations_loaded);
             this.model.conversations_removed.disconnect(on_conversations_removed);
             this.model.conversation_updated.disconnect(on_conversation_updated);
         }
-        if (monitor == null) {
-            this.model = null;
-            this.list.bind_model(null, row_factory);
-        } else {
-            this.model = new Model(monitor);
-            this.list.bind_model(this.model, row_factory);
+        this.to_restore_row = null;
+        this.selection_mode_enabled = false;
+        if (this.scheduled_visible_update != null) {
+            this.scheduled_visible_update.cancel();
+            this.scheduled_visible_update = null;
+        }
+        this.model = model;
+        this.list.bind_model(model, row_factory);
+        if (!this.visible_conversations.is_empty) {
+            this.visible_conversations = new Gee.HashSet<Geary.App.Conversation>();
+        }
+        if (model != null) {
             this.model.conversations_loaded.connect(on_conversations_loaded);
             this.model.conversations_removed.connect(on_conversations_removed);
             this.model.conversation_updated.connect(on_conversation_updated);
@@ -179,7 +189,8 @@ public class ConversationList.View : Gtk.ScrolledWindow, Geary.BaseInterface {
 
     private Gtk.Widget row_factory(Object convo_obj) {
         var convo = (Geary.App.Conversation) convo_obj;
-        var row = new Row(config, convo, this.selection_mode_enabled);
+        var row = new Row(config, convo, this.selection_mode_enabled,
+                          this.model.is_unified);
         row.toggle_flag.connect(on_toggle_flags);
         row.toggle_selection.connect(on_toggle_selection);
         return row;
@@ -400,9 +411,12 @@ public class ConversationList.View : Gtk.ScrolledWindow, Geary.BaseInterface {
         if (this.to_restore_row != null) {
             // Workaround GTK issue, activating/selecting row while model is
             // updated scrolls to top
+            var row = this.to_restore_row;
+            this.to_restore_row = null;
             GLib.Timeout.add(100, () => {
-                this.to_restore_row.activate();
-                this.to_restore_row = null;
+                if (row.get_parent() == this.list) {
+                    row.activate();
+                }
                 return false;
             });
         }
@@ -484,7 +498,7 @@ public class ConversationList.View : Gtk.ScrolledWindow, Geary.BaseInterface {
             var visible = new Gee.HashSet<Geary.App.Conversation>();
             Gtk.ListBoxRow? first = this.list.get_row_at_y((int) this.vadjustment.value);
 
-            if (first == null) {
+            if (first == null || this.model == null) {
                 this.visible_conversations = visible;
                 return Source.REMOVE;
             }
