@@ -7,6 +7,7 @@
 
 private class Geary.App.ConversationOperationQueue : BaseObject {
     public bool is_processing { get; private set; default = false; }
+    public bool is_empty { get { return this.mailbox.is_empty; } }
 
     /** Tracks progress running operations in this queue. */
     public Geary.ProgressMonitor progress_monitor { get; private set; }

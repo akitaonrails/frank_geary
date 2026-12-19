@@ -34,6 +34,7 @@ public class Geary.ImapEngine.Test : TestCase {
         base("Geary.ImapEngine.Test");
         add_test("remote_sync_retry_budget", remote_sync_retry_budget);
         add_test("flag_update_retry_policy", flag_update_retry_policy);
+        add_test("remote_session_reopen_policy", remote_session_reopen_policy);
     }
 
     public void remote_sync_retry_budget() throws GLib.Error {
@@ -78,6 +79,44 @@ public class Geary.ImapEngine.Test : TestCase {
         var permanent_operation = new RetryOperation();
         assert_false(permanent_operation.prepare_remote_retry(invalid));
         assert(permanent_operation.remote_retry_count == 0);
+    }
+
+    public void remote_session_reopen_policy() throws GLib.Error {
+        // Error disconnects reopen while folder and IMAP service remain active
+        assert_true(should_reopen_remote_session(
+            Geary.Imap.ClientSession.DisconnectReason.REMOTE_ERROR,
+            Geary.ClientService.Status.CONNECTED,
+            true
+        ));
+        assert_true(should_reopen_remote_session(
+            Geary.Imap.ClientSession.DisconnectReason.LOCAL_ERROR,
+            Geary.ClientService.Status.CONNECTED,
+            true
+        ));
+
+        // Unilateral server BYE (REMOTE_CLOSE) must also reopen an open folder
+        assert_true(should_reopen_remote_session(
+            Geary.Imap.ClientSession.DisconnectReason.REMOTE_CLOSE,
+            Geary.ClientService.Status.CONNECTED,
+            true
+        ));
+
+        // Local closes, closed folders, and non-connected pools must not reopen
+        assert_false(should_reopen_remote_session(
+            Geary.Imap.ClientSession.DisconnectReason.LOCAL_CLOSE,
+            Geary.ClientService.Status.CONNECTED,
+            true
+        ));
+        assert_false(should_reopen_remote_session(
+            Geary.Imap.ClientSession.DisconnectReason.REMOTE_CLOSE,
+            Geary.ClientService.Status.CONNECTED,
+            false
+        ));
+        assert_false(should_reopen_remote_session(
+            Geary.Imap.ClientSession.DisconnectReason.REMOTE_ERROR,
+            Geary.ClientService.Status.CONNECTION_FAILED,
+            true
+        ));
     }
 
 }

@@ -598,6 +598,10 @@ private class Geary.ImapEngine.ReplayQueue : BaseObject, Logging.Source {
                     debug("Replay remote error for %s on %s: %s (%s)", op.to_string(), to_string(),
                         replay_err.message, op.on_remote_error.to_string());
 
+                    if (!remote.is_valid) {
+                        yield this.owner.close_invalid_remote_session(remote);
+                    }
+
                     // If a recoverable failure and operation allows
                     // remote replay and not closing, re-schedule now
                     bool retryable = (

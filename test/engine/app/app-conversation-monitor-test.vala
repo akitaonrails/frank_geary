@@ -9,6 +9,25 @@
 class Geary.App.ConversationMonitorTest : TestCase {
 
 
+    private class StatefulMockFolder : Mock.Folder {
+
+        public Geary.Folder.OpenState test_open_state =
+            Geary.Folder.OpenState.LOCAL;
+
+        public StatefulMockFolder(Geary.Account? account,
+                                  Geary.FolderProperties? properties,
+                                  Geary.FolderPath? path,
+                                  Geary.Folder.SpecialUse used_as) {
+            base(account, properties, path, used_as, null);
+        }
+
+        public override Geary.Folder.OpenState get_open_state() {
+            return this.test_open_state;
+        }
+
+    }
+
+
     AccountInformation? account_info = null;
     Mock.Account? account = null;
     FolderRoot? folder_root = null;
@@ -29,6 +48,10 @@ class Geary.App.ConversationMonitorTest : TestCase {
         add_test("base_folder_message_removed", base_folder_message_removed);
         add_test("external_folder_message_appended", external_folder_message_appended);
         add_test("conversation_marked_as_deleted", conversation_marked_as_deleted);
+        add_test(
+            "refill_empty_local_folder_when_remote_opens",
+            refill_empty_local_folder_when_remote_opens
+        );
     }
 
     public override void set_up() {
@@ -556,6 +579,66 @@ class Geary.App.ConversationMonitorTest : TestCase {
         this.account.assert_expectations();
 
         return monitor;
+    }
+
+    public void refill_empty_local_folder_when_remote_opens() throws Error {
+        var folder = new StatefulMockFolder(
+            this.account,
+            new Mock.FolderPoperties(1, 1),
+            this.folder_root.get_child("inbox"),
+            INBOX
+        );
+        Email e1 = setup_email(1);
+        var paths = new Gee.HashMultiMap<EmailIdentifier,FolderPath>();
+        paths.set(e1.id, folder.path);
+
+        var monitor = new ConversationMonitor(folder, Email.Field.NONE, 10);
+
+        folder.expect_call("open_async");
+        // Initial LOCAL_ONLY scan finds 0 local rows while remote is still opening
+        ValaUnit.ExpectedCall local_list =
+            folder.expect_call("list_email_by_id_async");
+
+        monitor.start_monitoring.begin(NO_DELAY, null, this.async_completion);
+        monitor.start_monitoring.end(async_result());
+        wait_for_call(local_list);
+        while (this.main_loop.pending()) {
+            this.main_loop.iteration(true);
+        }
+
+        assert_equal<int?>(monitor.size, 0, "Initial local-only count");
+        assert_false(monitor.is_loading, "Idle before remote open");
+
+        // Remote opens: ReseedOperation must immediately mark monitor as loading
+        // and trigger a remote FORCE_UPDATE fill even though window_lowest is null
+        folder.expect_call("list_email_by_id_async");
+        folder.expect_call("list_email_by_id_async")
+            .returns_object(new Gee.ArrayList<Email>.wrap({e1}));
+        this.account.expect_call("get_special_folder");
+        this.account.expect_call("get_special_folder");
+        this.account.expect_call("get_special_folder");
+        this.account.expect_call("local_search_message_id_async");
+        this.account.expect_call("get_containing_folders_async")
+            .returns_object(paths);
+
+        folder.test_open_state = REMOTE;
+        folder.opened(REMOTE, 1);
+        assert_true(monitor.is_loading, "Expected loading immediately on remote open");
+
+        wait_for_signal(monitor, "conversations-added");
+        while (this.main_loop.pending()) {
+            this.main_loop.iteration(true);
+        }
+
+        assert_equal<int?>(monitor.size, 1, "Remote conversation loaded");
+        assert_false(monitor.is_loading, "Loading finished after remote fill");
+
+        folder.expect_call("close_async");
+        monitor.stop_monitoring.begin(null, this.async_completion);
+        monitor.stop_monitoring.end(async_result());
+
+        folder.assert_expectations();
+        this.account.assert_expectations();
     }
 
 }

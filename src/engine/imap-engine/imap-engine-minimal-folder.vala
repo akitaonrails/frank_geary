@@ -79,6 +79,7 @@ private class Geary.ImapEngine.MinimalFolder : Geary.Folder, Geary.FolderSupport
     private Nonblocking.Semaphore closed_semaphore = new Nonblocking.Semaphore();
 
     private Imap.FolderSession? remote_session = null;
+    private bool reopen_after_open_disconnect = false;
     private Nonblocking.Mutex remote_mutex = new Nonblocking.Mutex();
     private Nonblocking.ReportingSemaphore<bool> remote_wait_semaphore =
         new Nonblocking.ReportingSemaphore<bool>(false);
@@ -212,9 +213,13 @@ private class Geary.ImapEngine.MinimalFolder : Geary.Folder, Geary.FolderSupport
         if (this.open_count == 0)
             return Geary.Folder.OpenState.CLOSED;
 
-        return (this.remote_session != null)
+        return has_valid_remote_session()
            ? Geary.Folder.OpenState.REMOTE
            : Geary.Folder.OpenState.LOCAL;
+    }
+
+    private inline bool has_valid_remote_session() {
+        return this.remote_session != null && this.remote_session.is_valid;
     }
 
     /** {@inheritDoc} */
@@ -262,17 +267,46 @@ private class Geary.ImapEngine.MinimalFolder : Geary.Folder, Geary.FolderSupport
         check_open("claim_remote_session");
         debug("Claiming folder session");
 
+        while (!has_valid_remote_session()) {
+            if (this.open_cancellable == null ||
+                this.open_cancellable.is_cancelled()) {
+                throw new EngineError.ALREADY_CLOSED(
+                    "%s failed to open", to_string()
+                );
+            }
 
-        // If remote has not yet been opened and we are not in the
-        // process of closing the folder, open a session right away.
-        if (this.remote_session == null && !this.open_cancellable.is_cancelled()) {
+            if (this.remote_session != null && !this.remote_session.is_valid) {
+                this.remote_wait_semaphore.reset();
+            }
+
+            // If remote has not yet been opened and we are not in the
+            // process of closing the folder, open a session right away.
             this.open_remote_session.begin();
+
+            bool opened = yield this.remote_wait_semaphore.wait_for_result_async(
+                cancellable
+            );
+            if (!opened &&
+                (this.open_cancellable == null ||
+                 this.open_cancellable.is_cancelled())) {
+                throw new EngineError.ALREADY_CLOSED(
+                    "%s failed to open", to_string()
+                );
+            }
         }
 
-        if (!yield this.remote_wait_semaphore.wait_for_result_async(cancellable))
-            throw new EngineError.ALREADY_CLOSED("%s failed to open", to_string());
-
         return this.remote_session;
+    }
+
+    internal async void close_invalid_remote_session(Imap.FolderSession session) {
+        if (this.remote_session == session && !session.is_valid) {
+            yield close_remote_session(CloseReason.REMOTE_CLOSE);
+            if (this.open_cancellable != null &&
+                !this.open_cancellable.is_cancelled() &&
+                this._account.imap.current_status == CONNECTED) {
+                this.open_remote_session.begin();
+            }
+        }
     }
 
     /** {@inheritDoc} */
@@ -826,7 +860,7 @@ private class Geary.ImapEngine.MinimalFolder : Geary.Folder, Geary.FolderSupport
             // respect the NO_DELAY flag
             if (open_flags.is_all_set(OpenFlags.NO_DELAY)) {
                 // add NO_DELAY flag if it forces an open
-                if (this.remote_session == null)
+                if (!has_valid_remote_session())
                     this.open_flags |= OpenFlags.NO_DELAY;
 
                 this.open_remote_session.begin();
@@ -936,7 +970,7 @@ private class Geary.ImapEngine.MinimalFolder : Geary.Folder, Geary.FolderSupport
         // closed they will deadlock waiting for one to open), and if
         // this is a "clean" close, that is not forced due to error.
         bool flush_pending = (
-            this.remote_session != null &&
+            has_valid_remote_session() &&
             !local_reason.is_error() &&
             !remote_reason.is_error()
         );
@@ -972,6 +1006,7 @@ private class Geary.ImapEngine.MinimalFolder : Geary.Folder, Geary.FolderSupport
         this.replay_queue = null;
         this.open_cancellable = null;
         this.open_flags = OpenFlags.NONE;
+        this.reopen_after_open_disconnect = false;
 
         // Officially marks the folder as closed. Beyond this point it
         // may start to re-open again if open_async is called.
@@ -995,6 +1030,12 @@ private class Geary.ImapEngine.MinimalFolder : Geary.Folder, Geary.FolderSupport
         try {
             int token = yield this.remote_mutex.claim_async(this.open_cancellable);
 
+            if (this.open_count > 0 &&
+                this.remote_session != null &&
+                !this.remote_session.is_valid) {
+                yield close_remote_session(CloseReason.REMOTE_CLOSE);
+            }
+
             // Ensure we are open already and guard against someone
             // else having called this just before we did.
             if (this.open_count > 0 &&
@@ -1009,6 +1050,20 @@ private class Geary.ImapEngine.MinimalFolder : Geary.Folder, Geary.FolderSupport
             this.remote_mutex.release(ref token);
         } catch (Error err) {
             // Lock error
+        }
+    }
+
+    private void schedule_remote_open_retry(Cancellable? cancellable) {
+        if (cancellable != null && cancellable.is_cancelled()) {
+            return;
+        }
+        if (!this.reopen_after_open_disconnect &&
+            this._account.imap.current_status == CONNECTED) {
+            this.reopen_after_open_disconnect = true;
+            this.open_remote_session.begin();
+        } else {
+            this.reopen_after_open_disconnect = false;
+            this.remote_open_timer.start();
         }
     }
 
@@ -1065,6 +1120,9 @@ private class Geary.ImapEngine.MinimalFolder : Geary.Folder, Geary.FolderSupport
                 debug("Recoverable error opening remote: %s",
                       context.format_full_error());
                 notify_open_failed(Folder.OpenFailed.REMOTE_ERROR, err);
+                if (cancellable == null || !cancellable.is_cancelled()) {
+                    this.remote_open_timer.start();
+                }
             }
             return;
         }
@@ -1093,20 +1151,29 @@ private class Geary.ImapEngine.MinimalFolder : Geary.Folder, Geary.FolderSupport
         } catch (Error err) {
             // Normalisation failed, so we have a pretty serious
             // problem and should not try to use the folder further,
-            // unless the open was simply cancelled. So clean up, and
-            // force the folder closed.
+            // unless the open was simply cancelled or the session
+            // encountered a recoverable remote disconnect.
+            session.appended.disconnect(on_remote_appended);
+            session.updated.disconnect(on_remote_updated);
+            session.removed.disconnect(on_remote_removed);
             yield this._account.release_folder_session(session);
             if (!(err is IOError.CANCELLED)) {
-                Folder.CloseReason local_reason = CloseReason.LOCAL_ERROR;
-                Folder.CloseReason remote_reason = CloseReason.REMOTE_CLOSE;
-                if (!is_remote_error(err)) {
-                    notify_open_failed(OpenFailed.LOCAL_ERROR, err);
+                if (is_recoverable_failure(err)) {
+                    debug("Recoverable error normalizing remote: %s",
+                          err.message);
+                    schedule_remote_open_retry(cancellable);
                 } else {
-                    notify_open_failed(OpenFailed.REMOTE_ERROR, err);
-                    local_reason =  CloseReason.LOCAL_CLOSE;
-                    remote_reason = CloseReason.REMOTE_ERROR;
+                    Folder.CloseReason local_reason = CloseReason.LOCAL_ERROR;
+                    Folder.CloseReason remote_reason = CloseReason.REMOTE_CLOSE;
+                    if (!is_remote_error(err)) {
+                        notify_open_failed(OpenFailed.LOCAL_ERROR, err);
+                    } else {
+                        notify_open_failed(OpenFailed.REMOTE_ERROR, err);
+                        local_reason =  CloseReason.LOCAL_CLOSE;
+                        remote_reason = CloseReason.REMOTE_ERROR;
+                    }
+                    yield force_close(local_reason, remote_reason);
                 }
-                yield force_close(local_reason, remote_reason);
             }
             return;
         }
@@ -1128,6 +1195,9 @@ private class Geary.ImapEngine.MinimalFolder : Geary.Folder, Geary.FolderSupport
         } catch (Error err) {
             // Database failed, which is also a pretty serious
             // problem, so handle as per above.
+            session.appended.disconnect(on_remote_appended);
+            session.updated.disconnect(on_remote_updated);
+            session.removed.disconnect(on_remote_removed);
             yield this._account.release_folder_session(session);
             if (!(err is IOError.CANCELLED)) {
                 notify_open_failed(Folder.OpenFailed.LOCAL_ERROR, err);
@@ -1136,7 +1206,23 @@ private class Geary.ImapEngine.MinimalFolder : Geary.Folder, Geary.FolderSupport
             return;
         }
 
+        // The underlying ClientSession may have disconnected while
+        // awaiting local normalisation or database updates, before
+        // on_remote_disconnected was connected. Never install a dead
+        // FolderSession or the folder would stay stuck with an invalid
+        // remote session forever.
+        if (!session.is_valid) {
+            debug("Remote session disconnected before folder finished opening");
+            session.appended.disconnect(on_remote_appended);
+            session.updated.disconnect(on_remote_updated);
+            session.removed.disconnect(on_remote_removed);
+            yield this._account.release_folder_session(session);
+            schedule_remote_open_retry(cancellable);
+            return;
+        }
+
         // All done, can now hook up the session to the folder
+        this.reopen_after_open_disconnect = false;
         this.remote_session = session;
         this._properties.add(session.folder.properties);
         session.disconnected.connect(on_remote_disconnected);
@@ -1688,12 +1774,16 @@ private class Geary.ImapEngine.MinimalFolder : Geary.Folder, Geary.FolderSupport
             remote_reason,
             (obj, res) => {
                 this.close_remote_session.end(res);
-                // Once closed, if we are closing because an error
-                // occurred, but the folder is still open and so is
-                // the pool, try re-establishing the connection.
-                if (is_error &&
-                    this._account.imap.current_status == CONNECTED &&
-                    !this.open_cancellable.is_cancelled()) {
+                // Once closed, if the disconnect was not initiated
+                // locally and both the folder and pool are still open,
+                // re-establish the connection (including after a
+                // unilateral server BYE).
+                if (should_reopen_remote_session(
+                        reason,
+                        this._account.imap.current_status,
+                        this.open_cancellable != null &&
+                            !this.open_cancellable.is_cancelled()
+                    )) {
                     this.open_remote_session.begin();
                 }
             });

@@ -57,6 +57,21 @@ namespace Geary.ImapEngine {
     }
 
     /**
+     * Determines if a folder should reopen its remote session after disconnect.
+     */
+    internal static bool should_reopen_remote_session(
+        Imap.ClientSession.DisconnectReason reason,
+        ClientService.Status imap_status,
+        bool folder_open
+    ) {
+        return (
+            folder_open &&
+            imap_status == CONNECTED &&
+            reason != Imap.ClientSession.DisconnectReason.LOCAL_CLOSE
+        );
+    }
+
+    /**
      * Determines if an error was caused by the remote host or not.
      */
     private static bool is_remote_error(GLib.Error err) {

@@ -320,8 +320,8 @@ private abstract class Geary.ImapEngine.GenericAccount : Geary.Account {
      *
      * The account must have been opened before calling this method.
      */
-    public async Imap.FolderSession claim_folder_session(Geary.FolderPath path,
-                                                         GLib.Cancellable? cancellable)
+    public virtual async Imap.FolderSession claim_folder_session(Geary.FolderPath path,
+                                                                 GLib.Cancellable? cancellable)
         throws Error {
         check_open();
         debug("Acquiring folder session for: %s", path.to_string());
@@ -376,7 +376,7 @@ private abstract class Geary.ImapEngine.GenericAccount : Geary.Account {
     /**
      * Returns an IMAP folder session to the pool for cleanup and re-use.
      */
-    public async void release_folder_session(Imap.FolderSession session) {
+    public virtual async void release_folder_session(Imap.FolderSession session) {
         debug("Releasing folder session");
         Imap.ClientSession? old_session = session.close();
         if (old_session != null) {

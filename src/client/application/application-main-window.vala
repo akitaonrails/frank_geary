@@ -729,6 +729,17 @@ public class Application.MainWindow :
             this.folder_open.cancel();
             close_unified_inbox();
         }
+        if (this.selected_folder != null &&
+            this.selected_folder.opening_monitor != null) {
+            this.selected_folder.opening_monitor.finish.disconnect(
+                on_conversation_count_changed
+            );
+        }
+        if (this.conversations != null) {
+            this.conversations.progress_monitor.finish.disconnect(
+                on_conversation_count_changed
+            );
+        }
         if (this.application != null) {
             this.controller.account_available.disconnect(
                 on_account_available
@@ -839,7 +850,12 @@ public class Application.MainWindow :
             // selected model.
 
             if (this.selected_folder != null) {
-                this.progress_monitor.remove(this.selected_folder.opening_monitor);
+                if (this.selected_folder.opening_monitor != null) {
+                    this.selected_folder.opening_monitor.finish.disconnect(
+                        on_conversation_count_changed
+                    );
+                    this.progress_monitor.remove(this.selected_folder.opening_monitor);
+                }
                 this.selected_folder.properties.notify.disconnect(update_headerbar);
                 this.selected_folder = null;
             }
@@ -890,7 +906,12 @@ public class Application.MainWindow :
             // loading conversations.
 
             if (to_select != null) {
-                this.progress_monitor.add(to_select.opening_monitor);
+                if (to_select.opening_monitor != null) {
+                    this.progress_monitor.add(to_select.opening_monitor);
+                    to_select.opening_monitor.finish.connect(
+                        on_conversation_count_changed
+                    );
+                }
                 to_select.properties.notify.connect(update_headerbar);
 
                 this.conversations = new_conversation_monitor(to_select);
@@ -1813,6 +1834,7 @@ public class Application.MainWindow :
         to_open.scan_completed.connect(on_conversation_count_changed);
         to_open.conversations_added.connect(on_conversation_count_changed);
         to_open.conversations_removed.connect(on_conversation_count_changed);
+        to_open.progress_monitor.finish.connect(on_conversation_count_changed);
 
         to_open.start_monitoring.begin(
             NO_DELAY,
@@ -1839,6 +1861,7 @@ public class Application.MainWindow :
         to_close.scan_completed.disconnect(on_conversation_count_changed);
         to_close.conversations_added.disconnect(on_conversation_count_changed);
         to_close.conversations_removed.disconnect(on_conversation_count_changed);
+        to_close.progress_monitor.finish.disconnect(on_conversation_count_changed);
 
         to_close.stop_monitoring.begin(
             null,
@@ -1984,6 +2007,17 @@ public class Application.MainWindow :
                 ? this.unified_inbox.get_n_items() : this.conversations.size;
             if (size == 0) {
                 if (this.unified_inbox != null && this.unified_inbox.is_loading) {
+                    return;
+                }
+                if (this.selected_folder != null &&
+                    this.conversations != null &&
+                    should_defer_empty_folder_state(
+                        this.selected_folder.used_as,
+                        this.selected_folder.properties.email_total,
+                        this.selected_folder.opening_monitor != null &&
+                            this.selected_folder.opening_monitor.is_in_progress,
+                        this.conversations.is_loading
+                    )) {
                     return;
                 }
                 // Let the user know if there's no available conversations
@@ -2272,6 +2306,19 @@ public class Application.MainWindow :
         } else {
             focus_previous_pane();
         }
+    }
+
+    internal static bool should_defer_empty_folder_state(
+        Geary.Folder.SpecialUse folder_use,
+        int expected_email_total,
+        bool folder_opening,
+        bool monitor_loading
+    ) {
+        return (
+            folder_use != SEARCH &&
+            expected_email_total > 0 &&
+            (folder_opening || monitor_loading)
+        );
     }
 
     internal static bool should_navigate_back_on_mouse_button(

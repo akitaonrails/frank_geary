@@ -91,6 +91,16 @@ public class Geary.App.ConversationMonitor : BaseObject, Logging.Source {
     /** Determines if this monitor is monitoring the base folder. */
     public bool is_monitoring { get; private set; default = false; }
 
+    /** Determines if the monitor has active or queued load operations. */
+    public bool is_loading {
+        get {
+            return (
+                this.progress_monitor.is_in_progress ||
+                !this.queue.is_empty
+            );
+        }
+    }
+
     /** Determines if more conversations should be loaded. */
     public bool should_load_more {
         get {

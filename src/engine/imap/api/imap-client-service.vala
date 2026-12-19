@@ -313,16 +313,32 @@ public class Geary.Imap.ClientService : Geary.ClientService {
             }
         }
 
-        int needed = this.min_pool_size - this.all_sessions.size;
-        if (needed <= 0 && is_claiming) {
-            needed = 1;
-        }
+        int needed = get_needed_pool_sessions(
+            this.min_pool_size,
+            this.all_sessions.size,
+            is_claiming,
+            this.current_status
+        );
 
         // Open as many as needed in parallel
         while (needed > 0) {
             add_pool_session.begin();
             needed--;
         }
+    }
+
+    /** Determines how many new sessions should be opened for the pool. */
+    internal static int get_needed_pool_sessions(int min_pool_size,
+                                                 int current_sessions,
+                                                 bool is_claiming,
+                                                 Geary.ClientService.Status current_status) {
+        int needed = min_pool_size - current_sessions;
+        if (needed <= 0 &&
+            (is_claiming ||
+             (current_status != CONNECTED && current_sessions > 0))) {
+            needed = 1;
+        }
+        return needed;
     }
 
     private async void add_pool_session() {

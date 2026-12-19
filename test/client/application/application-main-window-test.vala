@@ -14,6 +14,10 @@ class Application.MainWindowTest : TestCase {
         add_test("mouse_back_unfolded_window", mouse_back_unfolded_window);
         add_test("mouse_back_conversation_viewer", mouse_back_conversation_viewer);
         add_test("mouse_back_inner_leaflet_states", mouse_back_inner_leaflet_states);
+        add_test(
+            "empty_folder_state_deferred_while_loading",
+            empty_folder_state_deferred_while_loading
+        );
     }
 
     public void mouse_back_button_filtering() throws GLib.Error {
@@ -138,6 +142,29 @@ class Application.MainWindowTest : TestCase {
             true,
             false,
             true
+        ));
+    }
+
+    public void empty_folder_state_deferred_while_loading() throws GLib.Error {
+        // Non-empty folder still opening or loading conversations stays on loading view
+        assert_true(MainWindow.should_defer_empty_folder_state(
+            Geary.Folder.SpecialUse.INBOX, 120, true, false
+        ));
+        assert_true(MainWindow.should_defer_empty_folder_state(
+            Geary.Folder.SpecialUse.INBOX, 120, false, true
+        ));
+
+        // Once both folder open and monitor loading complete, empty state may render
+        assert_false(MainWindow.should_defer_empty_folder_state(
+            Geary.Folder.SpecialUse.INBOX, 120, false, false
+        ));
+
+        // Truly empty folders (email_total == 0) and SEARCH folders never defer
+        assert_false(MainWindow.should_defer_empty_folder_state(
+            Geary.Folder.SpecialUse.INBOX, 0, true, true
+        ));
+        assert_false(MainWindow.should_defer_empty_folder_state(
+            Geary.Folder.SpecialUse.SEARCH, 10, true, true
         ));
     }
 
